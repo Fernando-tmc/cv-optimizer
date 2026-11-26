@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
 """
-CV Optimizer — VERSION 1.3.4
-Interface Streamlit premium avec design moderne et backend complet
+CV Optimizer — interface Streamlit (outil interne TMC Montréal)
 
-✨ PERFORMANCE OPTIMIZATIONS (30-35% faster):
-- ✅ Fix #1: Matching analysis reuse (saves 15-20s per generation)
-- ✅ Fix #2: Reduced timeline renders from 6 to 2 (saves 1-3s)
-- ✅ Result: 60-75s → 37-52s generation time
+Fonctions :
+- Dépôt d'un CV (requis), d'une description de poste et d'une grille de compétences (optionnelles)
+- « CV converti TMC » : CV au format Word TMC, en français ou en anglais, anonymisé ou non
+- « Tableau de matching » : correspondance CV / description de poste, avec score global
+- Connexion par mot de passe commun, ou par comptes individuels si Supabase est configuré
 
-🔧 Features:
-- Skills Matrix Upload section added for Morgan Stanley
-- Validation before CV generation for Morgan Stanley
-- Correct generation method (generate_ms_cv_3parts) with Skills Matrix path
-- Modern UI with professional design
+Vie privée (voir README, section « Vie privée et conformité ») :
+- Fichiers temporaires effacés à la fin de chaque traitement, même en cas d'erreur
+- Aucune donnée de CV dans les journaux du serveur
+- Courriels, téléphones et liens de profils retirés avant l'envoi à l'IA
+
+Maintenance : Aymeric Lefébure — TMC Montréal
 """
 
 import streamlit as st
@@ -26,7 +27,6 @@ import extra_streamlit_components as stx
 import PyPDF2
 from docx import Document
 import json
-import requests
 
 # Charger les variables d'environnement depuis .env
 load_dotenv()
@@ -50,7 +50,7 @@ st.set_page_config(
 )
 
 # ==========================================
-# 🎨 CSS CENTRALISÉ (V1.3.4 Style)
+# 🎨 CSS CENTRALISÉ
 # ==========================================
 def local_css():
     """Styles CSS modernes et centralisés"""
@@ -140,30 +140,6 @@ def local_css():
             font-size: 1.1rem;
             margin-top: 0.3rem;
             line-height: 1.6;
-        }}
-        
-        /* ========== CLIENT INFO CARDS ========== */
-        .client-card {{
-            padding: 1.5rem;
-            border-radius: 12px;
-            margin: 1.5rem 0;
-            font-size: 0.95rem;
-            line-height: 1.8;
-        }}
-        
-        .client-card-ms {{
-            background: linear-gradient(135deg, #EFF6FF 0%, #DBEAFE 100%);
-            border-left: 4px solid #3B82F6;
-        }}
-        
-        .client-card-cae {{
-            background: linear-gradient(135deg, #F0FDF4 0%, #DCFCE7 100%);
-            border-left: 4px solid #22C55E;
-        }}
-        
-        .client-card-desj {{
-            background: linear-gradient(135deg, #FEF3C7 0%, #FDE68A 100%);
-            border-left: 4px solid #F59E0B;
         }}
         
         /* ========== CARDS ========== */
@@ -403,49 +379,6 @@ def local_css():
     </style>
     """, unsafe_allow_html=True)
 
-# ==========================================
-# 📊 CLIENT DATA DICTIONARY
-# ==========================================
-CLIENT_DATA = {
-    "Morgan Stanley": {
-        "rules": [
-            "🇬🇧 <strong>English only</strong> (auto)",
-            "🔒 <strong>Always Anonymized</strong> (auto)",
-            "📄 Format: Cover + Skills Matrix + Details",
-            "🎯 Financial experience highly valued"
-        ],
-        "card_class": "client-card-ms",
-        "show_language": False,
-        "anonymize": True,
-        "language": "English",
-        "use_skizmatrix": True
-    },
-    "CAE": {
-        "rules": [
-            "🌐 <strong>French or English</strong> (your choice)",
-            "🔒 <strong>Always Anonymized</strong> (required)",
-            "📄 Format: Standard",
-            "🎯 Aerospace/Defense experience valued"
-        ],
-        "card_class": "client-card-cae",
-        "show_language": True,
-        "anonymize": True,
-        "language": None,
-        "use_skizmatrix": False
-    },
-    "Desjardins": {
-        "rules": [
-            "🌐 <strong>French only</strong>",
-            "📄 Format: Branded with logo",
-            "🎯 Quebec experience valued"
-        ],
-        "card_class": "client-card-desj",
-        "show_language": False,
-        "anonymize": False,
-        "language": "French",
-        "use_skizmatrix": False
-    }
-}
 
 # ==========================================
 # 🎨 HORIZONTAL TIMELINE
@@ -604,8 +537,6 @@ if 'matching_done' not in st.session_state:
     st.session_state.matching_done = False
 if 'matching_data' not in st.session_state:
     st.session_state.matching_data = None
-if 'selected_client' not in st.session_state:
-    st.session_state.selected_client = "Desjardins"
 if 'selected_language' not in st.session_state:
     st.session_state.selected_language = "French"
 if 'anonymized' not in st.session_state:
@@ -802,13 +733,13 @@ def show_login_screen():
                     st.warning("🔧 Problème de configuration détecté : " + st.session_state.login_diag)
         else:
             # Repli : mot de passe unique (tant que Supabase n'est pas configuré)
-            password = st.text_input("Password", type="password", key="password_input")
-            if st.button("🚀 Access CV Optimizer", use_container_width=True):
+            password = st.text_input("Mot de passe", type="password", key="password_input")
+            if st.button("🚀 Se connecter", use_container_width=True, key="legacy_login_btn"):
                 correct_password = os.getenv('APP_PASSWORD') or st.secrets.get("APP_PASSWORD", "")
                 if not correct_password:
-                    st.error("❌ Password not configured on server. Contact administrator.")
+                    st.error("❌ Mot de passe non configuré sur le serveur. Contactez l'administrateur.")
                 elif password != correct_password:
-                    st.error("❌ Incorrect password. Please try again.")
+                    st.error("❌ Mot de passe incorrect. Réessayez.")
                 else:
                     st.session_state.authenticated = True
                     st.session_state.role = 'user'
@@ -820,7 +751,7 @@ def show_login_screen():
     st.markdown("<br><br><br>", unsafe_allow_html=True)
     st.markdown("""
     <div style="text-align: center; margin-top: 3rem; font-size: 0.85rem; color: #6B7280;">
-        Professional CV Optimizer © 2025
+        CV Optimizer · Outil interne TMC Montréal
     </div>
     """, unsafe_allow_html=True)
 
@@ -846,7 +777,7 @@ def main_app():
         st.markdown("""
         <div class="privacy-note">
             <span>🔒</span>
-            <span>Vos données sont traitées de façon sécurisée et jamais conservées</span>
+            <span><b>Confidentialité</b><br>Le CV est analysé par une IA (Anthropic, États-Unis), puis effacé de l'outil dès la fin du traitement. Anthropic le conserve au plus 30 jours et ne l'utilise pas pour entraîner ses modèles. Le téléphone et le courriel du candidat ne sont jamais transmis.</span>
         </div>
         """, unsafe_allow_html=True)
         
@@ -919,6 +850,7 @@ def main_app():
             label_visibility="collapsed",
             key=f"cv_uploader_{st.session_state.reset_counter}"
         )
+        st.caption("⚠️ Avant dépôt, retirez la photo et toute donnée sensible inutile (date de naissance, NAS, état civil).")
         if cv_file:
             st.session_state.cv_file = cv_file
             st.success(f"✅ {cv_file.name}")
@@ -1074,41 +1006,12 @@ def process_cv_matching():
         st.session_state.processing = False
         import traceback
         st.code(traceback.format_exc())
+    finally:
+        _cleanup_tmp()
 
 # ==========================================
 # 📊 DISPLAY RESULTS
 # ==========================================
-
-def build_matching_report_docx(results, parsed_cv):
-    """Construit un .docx du tableau de matching (à envoyer au candidat)."""
-    from docx import Document
-    import io
-    doc = Document()
-    nom = (parsed_cv.get('nom_complet') or 'Candidat').strip()
-    doc.add_heading(f"Analyse de matching — {nom}", level=1)
-    doc.add_paragraph(f"Score global : {results.get('score_matching', 0)}/100")
-    domaines = results.get('domaines_analyses', [])
-    if domaines:
-        t = doc.add_table(rows=1, cols=4)
-        t.style = 'Table Grid'
-        hdr = t.rows[0].cells
-        hdr[0].text, hdr[1].text, hdr[2].text, hdr[3].text = 'Domaine', 'Poids', 'Score', 'Commentaire'
-        for d in domaines:
-            c = t.add_row().cells
-            c[0].text = str(d.get('domaine', ''))
-            c[1].text = f"{d.get('poids', '')}%"
-            c[2].text = f"{d.get('score', '')}/{d.get('score_max', '')}"
-            from cv_enricher import strip_score_mentions
-            c[3].text = strip_score_mentions(d.get('commentaire', ''))
-    synth = results.get('synthese_matching', '')
-    if synth:
-        doc.add_heading("Synthèse", level=2)
-        doc.add_paragraph(synth)
-    buf = io.BytesIO()
-    doc.save(buf)
-    buf.seek(0)
-    return buf.getvalue()
-
 
 def display_matching_results(data):
     """Display matching results with professional styling"""
@@ -1351,6 +1254,7 @@ def process_cv_generation():
         # L'enrichissement s'aligne directement sur l'offre en UN seul appel (prompt simplifié).
         data = {
             'parsed_cv': parsed_cv,
+            'source_text': cv_text,
             'jd_text': jd_text or "(Aucune description de poste fournie — reformate fidèlement le CV au format TMC, sans cibler d'offre.)",
             'matching_analysis': None,
             'force_simple': True,
@@ -1362,6 +1266,8 @@ def process_cv_generation():
         st.error(f"❌ Erreur : {e}")
         import traceback
         st.code(traceback.format_exc())
+    finally:
+        _cleanup_tmp()
 
 
 def generate_cv(data):
@@ -1398,6 +1304,7 @@ def generate_cv(data):
         
         with tempfile.NamedTemporaryFile(delete=False, suffix='.docx') as tmp_file:
             output_path = tmp_file.name
+        _track_tmp(output_path)
         
         suffix = '_Anonymise' if st.session_state.get('anonymized', False) else ''
         template_file = f"Template_{template_lang}{suffix}.docx"
@@ -1427,10 +1334,12 @@ def generate_cv(data):
                 sm_in = st.session_state.skills_matrix_file
                 sm_suffix = Path(sm_in.name).suffix or '.docx'
                 sm_path = Path(output_path).parent / f"skillmatrix_{ts}{sm_suffix}"
+                _track_tmp(sm_path)
                 with open(sm_path, 'wb') as f:
                     sm_in.seek(0)
                     f.write(sm_in.read())
                 merged_path = Path(output_path).parent / f"cv_merged_{ts}.docx"
+                _track_tmp(merged_path)
                 enricher.insert_skills_matrix_page2(output_path, str(sm_path), str(merged_path), target_language=st.session_state.selected_language)
                 output_path = str(merged_path)
             except Exception as _sm_e:
@@ -1444,7 +1353,16 @@ def generate_cv(data):
             
             os.unlink(output_path)
             
-            st.success("🎉 **CV Generated Successfully!**")
+            st.success("🎉 **CV généré**")
+            try:
+                from cv_enricher import CVEnricher as _CE
+                _flags = _CE.check_fidelity(enriched_cv, data.get('source_text') or '')
+                if _flags:
+                    st.warning("🔎 **À vérifier avant envoi** : ces termes mis en avant n'apparaissent pas tels quels "
+                               "dans le CV source (reformulation, traduction ou invention possible) : "
+                               + ", ".join(_flags[:15]) + ("…" if len(_flags) > 15 else ""))
+            except Exception as _fe:
+                print(f">>> Controle de fidelite ignore : {_fe!r}", flush=True)
             
             parsed_cv = data.get('parsed_cv', {})
             nom_complet = parsed_cv.get('nom_complet', 'Candidate')
@@ -1511,15 +1429,40 @@ def generate_cv(data):
 # 🛠️ HELPER FUNCTIONS
 # ==========================================
 
+def _track_tmp(path):
+    """Memorise un fichier temporaire pour l'effacer en fin de traitement (vie privee)."""
+    try:
+        st.session_state.setdefault('_tmp_paths', []).append(str(path))
+    except Exception:
+        pass
+    return path
+
+
+def _cleanup_tmp():
+    """Efface TOUS les fichiers temporaires du traitement (CV, JD, skill matrix, Word intermediaires)."""
+    paths = st.session_state.get('_tmp_paths', []) or []
+    n = 0
+    for p in paths:
+        try:
+            if p and os.path.exists(p):
+                os.unlink(p)
+                n += 1
+        except Exception:
+            pass
+    st.session_state['_tmp_paths'] = []
+    if n:
+        print(f">>> Vie privee : {n} fichier(s) temporaire(s) efface(s)", flush=True)
+
+
 def save_uploaded(file, suffix=None) -> Path:
-    """Save uploaded file to temp directory"""
+    """Save uploaded file to temp directory (efface automatiquement en fin de traitement)"""
     suffix = suffix or Path(file.name).suffix
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
     file.seek(0)
     tmp.write(file.read())
     tmp.flush()
     tmp.close()
-    return Path(tmp.name)
+    return _track_tmp(Path(tmp.name))
 
 # ==========================================
 # 🔚 FOOTER
@@ -1532,8 +1475,8 @@ def show_footer():
     st.markdown(
         f"""
         <div class='tmc-footer'>
-            <strong>CV Optimizer V1.3.4</strong> — Outil professionnel de génération de CV<br>
-            © 2025 Tous droits réservés
+            <strong>CV Optimizer</strong> — Outil interne TMC Montréal<br>
+            © 2026 TMC · Usage réservé aux équipes TMC
         </div>
         """,
         unsafe_allow_html=True,
@@ -1556,7 +1499,7 @@ def show_admin_dashboard():
     c4.metric("Coût total estimé", f"${sdata['cost']:.2f}")
     c5.metric("Coût moyen / CV", f"${sdata['cost_per_cv']:.3f}" if sdata["cv_count"] else "—")
     c6.metric("Tokens in / out", f"{sdata['input_tokens']:,} / {sdata['output_tokens']:,}")
-    st.caption("Compteur fichier — se réinitialise au redéploiement. Prix Sonnet 4.5 : $3 / $15 par MTok.")
+    st.caption("Compteur fichier — se réinitialise au redéploiement. Prix Claude Sonnet 5.5 : 2 $ / 10 $ US par million de tokens (entrée / sortie).")
     if st.button("🔄 Réinitialiser le compteur", key="reset_stats_btn"):
         reset_stats()
         st.rerun()
@@ -1564,8 +1507,8 @@ def show_admin_dashboard():
 
 if __name__ == "__main__":
     _admin = st.query_params.get("admin")
-    _admin_code = os.getenv("ADMIN_CODE") or "TMC-ADMIN-2026"
-    if _admin and _admin == _admin_code:
+    _admin_code = os.getenv("ADMIN_CODE", "").strip()  # pas de code par defaut dans le code source
+    if _admin and _admin_code and _admin == _admin_code:
         show_admin_dashboard()
         st.stop()
 

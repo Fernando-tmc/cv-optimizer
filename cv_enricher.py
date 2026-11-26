@@ -1,7 +1,15 @@
 #!/usr/bin/env python3
 """
-Universal CV Enricher
-Reads any CV → Enriches with AI → Generates professional CV
+CV Optimizer — moteur (lecture du CV, IA, génération du Word TMC)
+
+1. Lecture : PDF, DOCX, DOC, TXT (OCR pour les PDF scannés)
+2. Masquage des coordonnées (courriel, téléphone, liens de profils) avant tout envoi à l'IA
+3. Analyse par l'IA (Claude Sonnet 5.5, Anthropic) : extraction structurée, puis rédaction fidèle
+4. Garde-fous : arrêt propre si réponse tronquée ou vide, réparation locale du JSON,
+   filet de langue, contrôle de fidélité des termes mis en avant
+5. Génération du Word à partir des modèles Template_{FR|EN}[_Anonymise].docx
+
+Maintenance : Aymeric Lefébure — TMC Montréal
 """
 
 import os
@@ -27,11 +35,9 @@ print(">>> cv_enricher module loading", flush=True)
 
 import tempfile
 
-# Modèles : Sonnet (qualité) pour matching/enrichissement, Haiku (rapide) pour la lecture du CV
-# Sonnet 4.5 est retire le 30/11/2026 -> Sonnet 5.5. Modifiable sans code via la variable Render CLAUDE_MODEL
-# (ex. remettre "claude-sonnet-4-5-20250929" en cas de souci, tant qu'il existe).
+# Modele IA : Claude Sonnet 5.5 (Sonnet 4.5 retire le 30/11/2026).
+# Modifiable sans toucher au code via la variable d'environnement Render CLAUDE_MODEL.
 _MODEL_MAIN = os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5")
-_MODEL_FAST = "claude-haiku-4-5-20251001"
 
 # ==========================================
 # 📊 COMPTEUR D'USAGE (fichier - reset au redeploiement)
@@ -189,6 +195,8 @@ class CVEnricher:
             kwargs.pop("temperature", None)
             eb = dict(kwargs.pop("extra_body", None) or {})
             eb.setdefault("thinking", {"type": "between_tools"})
+            if os.getenv("AI_US_ONLY", "").strip().lower() in ("1", "true", "yes", "oui"):
+                eb.setdefault("inference_geo", "us")  # traitement IA aux Etats-Unis uniquement (+10 % de cout)
             kwargs["extra_body"] = eb
         # Streaming : obligatoire pour les longues reponses (CV de 10-20 pages) et evite les
         # coupures de connexion HTTP pendant une generation longue. Resultat identique a create().
@@ -441,9 +449,23 @@ class CVEnricher:
     _CHUNK_TARGET = 15000
     _CHUNK_WORKERS = 5
 
+    @staticmethod
+    def redact_contacts(text: str) -> str:
+        """Vie privee : retire courriels, telephones et liens de profils AVANT l'envoi a l'IA
+        (le CV TMC ne les utilise jamais)."""
+        import re as _re
+        t = text or ""
+        t = _re.sub(r"[\w.+-]+@[\w-]+(\.[\w-]+)+", "[courriel retiré]", t)
+        t = _re.sub(r"(https?://)?(www\.)?(linkedin\.com|github\.com|facebook\.com|instagram\.com|x\.com|twitter\.com)/[^\s,;)]*",
+                    "[lien retiré]", t, flags=_re.I)
+        t = _re.sub(r"(?<![\w])(\+?\d{1,3}[\s.-]{0,2})?\(?\d{3}\)?[\s.-]{0,3}\d{3}[\s.-]{1,3}\d{4}(?![\w])", "[téléphone retiré]", t)
+        t = _re.sub(r"(?<![\w])\+\d{2,3}[\s.]?\d(?:[\s.]?\d{2}){4}(?![\w])", "[téléphone retiré]", t)
+        return t
+
     def parse_cv_with_claude(self, cv_text: str) -> Dict[str, Any]:
         """Parse le CV. CV court : 1 appel. CV long : morceaux lus en parallele puis fusionnes."""
         self.last_error = None
+        cv_text = self.redact_contacts(cv_text)
         if len(cv_text or "") <= self._CHUNK_THRESHOLD:
             return self._parse_cv_single(cv_text)
         chunks = self._split_cv_text(cv_text)
@@ -659,14 +681,13 @@ RÈGLES CRITIQUES:
             parsed_data = _loads_robust(response_text)
             print(f"✅ Parsing réussi!")
             print(f"   Nom: [ANONYMIZED]")
-            print(f"   Langues: {', '.join(parsed_data.get('langues', []))}")
             print(f"   Lieu: [ANONYMIZED]")
             print(f"   Compétences: {len(parsed_data.get('competences', []))}")
             print(f"   Expériences: {len(parsed_data.get('experiences', []))}")
             return parsed_data
         except json.JSONDecodeError as e:
             print(f"⚠️ Erreur JSON: {e}")
-            print(f"Réponse brute: {response_text[:500]}")
+            print(f"Réponse brute: [masquée - {len(response_text)} caractères]")
             return {}
 
     # ========================================
@@ -718,10 +739,10 @@ EXPÉRIENCES:
             for form in parsed_cv.get('formation', []):
                 cv_text += f"- {form.get('diplome', '')} | {form.get('institution', '')} | {form.get('annee', '')}\n"
         
-            # PROMPT FOCALISÉ SUR L'ANALYSE DE MATCHING UNIQUEMENT - VERSION ULTRA-STRICTE V1.3.9
+            # PROMPT FOCALISÉ SUR L'ANALYSE DE MATCHING UNIQUEMENT
             prompt = f"""Tu es un système d'évaluation automatisé ULTRA-STRICT qui analyse le matching entre CV et Job Description.
 
-🎯 ANALYSE DE MATCHING PONDÉRÉE (VERSION ULTRA-STRICTE V1.3.9):
+🎯 ANALYSE DE MATCHING PONDÉRÉE:
 
 ⚠️ PRINCIPE FONDAMENTAL - ÉVALUATION ULTRA-RIGOUREUSE:
 - Tu es un RECRUTEUR SENIOR EXTRÊMEMENT EXIGEANT avec 15+ ans d'expérience
@@ -1033,7 +1054,7 @@ Génère l'analyse maintenant:"""
                 matching_result = _loads_robust(response_text)
                 print(f">>> JSON parsed successfully!", flush=True)
                 
-                # V1.3.5 FIX ULTIME: Recalculer TOUS les scores pondérés pour garantir cohérence
+                # Recalculer TOUS les scores pondérés pour garantir cohérence
                 if 'domaines_analyses' in matching_result and matching_result['domaines_analyses']:
                     # Vérifier si Claude a mis les scores BRUTS (0-100) au lieu des scores pondérés
                     # Indice: Si la somme des scores > 100, ce sont des scores bruts
@@ -1198,6 +1219,77 @@ Return the corrected JSON directly:"""
     _EXP_BATCH = 6       # experiences par paquet
     _EXP_PARALLEL_MIN = 9  # en dessous : un seul appel (CV normaux inchanges)
 
+    # ------------------------------------------------------------------
+    # Filet de securite langue : detecte les phrases dans la mauvaise langue et les traduit
+    # ------------------------------------------------------------------
+    _FR_W = {"de","des","du","la","le","les","et","pour","avec","dans","sur","au","aux","une","un","en","par","plus","d'un","d'une"}
+    _EN_W = {"the","and","of","for","with","in","on","to","a","an","by","from","across","including","over"}
+
+    @classmethod
+    def _guess_lang(cls, text):
+        import re as _re
+        t = _re.sub(r"\*\*", "", str(text or "")).lower()
+        words = _re.findall(r"[a-zàâçéèêëîïôûùüÿœ']+", t)
+        if len(words) < 4:
+            return None
+        fr = sum(w in cls._FR_W for w in words) + 2 * len(_re.findall(r"[àâçéèêëîïôûùüœ]", t))
+        en = sum(w in cls._EN_W for w in words)
+        if fr >= 3 and fr > en * 1.5:
+            return "fr"
+        if en >= 2 and en > fr * 1.5:
+            return "en"
+        return None
+
+    def _ensure_language(self, enriched, language):
+        """Traduit les textes rediges dans la mauvaise langue (profil, competences, responsabilites)."""
+        if not isinstance(enriched, dict):
+            return enriched
+        target = "fr" if str(language).lower().startswith(("fr", "fran")) else "en"
+        slots = []  # (getter, setter)
+        def add(container, key):
+            v = container.get(key) if isinstance(container, dict) else container[key]
+            if isinstance(v, str) and self._guess_lang(v) not in (None, target):
+                slots.append((container, key, v))
+        if isinstance(enriched.get("profil_enrichi"), str):
+            add(enriched, "profil_enrichi")
+        comp = enriched.get("competences_enrichies")
+        if isinstance(comp, dict):
+            for cat, items in comp.items():
+                if isinstance(items, list):
+                    for i in range(len(items)):
+                        add(items, i)
+        for exp in enriched.get("experiences_enrichies") or []:
+            if isinstance(exp, dict) and isinstance(exp.get("responsabilites"), list):
+                for i in range(len(exp["responsabilites"])):
+                    add(exp["responsabilites"], i)
+        if not slots:
+            return enriched
+        print(f">>> Filet langue : {len(slots)} texte(s) dans la mauvaise langue -> traduction en {language}", flush=True)
+        import json as _json, re as _re
+        texts = [t for _, _, t in slots]
+        prompt = ("Traduis CHAQUE texte ci-dessous en " + str(language) + ". Conserve EXACTEMENT les marqueurs **gras** "
+                  "autour des memes termes, ne traduis pas les noms propres, technologies, acronymes et noms d'outils. "
+                  + ("Pour les responsabilites, commence par un verbe d'action au passe (Led, Designed, Managed...). "
+                     if target == "en" else "Pour les responsabilites, garde un style nominal (Conception de..., Realisation de...). ")
+                  + "N'ajoute ni ne retire aucune information. Reponds UNIQUEMENT avec un tableau JSON de chaines, "
+                  "meme longueur et meme ordre que l'entree.\n\nTEXTES (JSON): " + _json.dumps(texts, ensure_ascii=False))
+        try:
+            resp = self._track_create(model=_MODEL_MAIN, max_tokens=16000, timeout=300.0,
+                                      messages=[{"role": "user", "content": prompt}])
+            raw = resp.content[0].text.strip()
+            m = _re.search(r"\[.*\]", raw, _re.S)
+            out = _loads_robust(m.group(0)) if m else None
+        except Exception as e:
+            print(f">>> Filet langue : echec ({e!r}) -> textes laisses tels quels", flush=True)
+            return enriched
+        if not isinstance(out, list) or len(out) != len(slots):
+            print(">>> Filet langue : format inattendu -> textes laisses tels quels", flush=True)
+            return enriched
+        for (container, key, _), new in zip(slots, out):
+            if isinstance(new, str) and new.strip():
+                container[key] = new
+        return enriched
+
     def enrich_cv_parallel(self, parsed_cv, jd_text, language="French",
                            matching_analysis=None, force_simple=False):
         """CV long : redaction des experiences en paquets EN PARALLELE.
@@ -1206,7 +1298,7 @@ Return the corrected JSON directly:"""
         exps = parsed_cv.get('experiences') or []
         kw = dict(language=language, matching_analysis=matching_analysis, force_simple=force_simple)
         if len(exps) < self._EXP_PARALLEL_MIN:
-            return self.enrich_cv_with_prompt(parsed_cv, jd_text, **kw)
+            return self._ensure_language(self.enrich_cv_with_prompt(parsed_cv, jd_text, **kw), language)
         B = self._EXP_BATCH
         batches = [list(range(i, min(i + B, len(exps)))) for i in range(0, len(exps), B)]
         print(f">>> Redaction en {len(batches)} paquets paralleles ({len(exps)} experiences)", flush=True)
@@ -1262,7 +1354,7 @@ Return the corrected JSON directly:"""
             all_exp.extend(got)
         main['experiences_enrichies'] = all_exp
         print(f"✅ Redaction fusionnee: {len(all_exp)} experiences", flush=True)
-        return main
+        return self._ensure_language(main, language)
 
     def enrich_cv_with_prompt(
         self, 
@@ -1335,6 +1427,28 @@ EXPÉRIENCES:
                 cv_text += f"- {cert_name} | {cert_org} | {cert_year}\n"
         
             # PROMPT ULTRA-RENFORCÉ POUR COHÉRENCE ABSOLUE
+            _is_fr = str(language).lower().startswith(("fr", "fran"))
+            if _is_fr:
+                style_rule = ('Style NOMINAL uniforme : chaque ligne commence par un nom d\'action ("Conception de…", '
+                              '"Réalisation de…", "Développement de…", "Migration de…", "Analyse de…")')
+                style_short = 'style NOMINAL ("Conception de…", "Réalisation de…")'
+            else:
+                style_rule = (f'Style uniforme EN {language.upper()} : chaque ligne commence par un VERBE D\'ACTION au passé '
+                              '("Led…", "Designed…", "Commissioned…", "Managed…", "Reviewed…"), sans "I"/"my". '
+                              'Les exemples français de ce prompt illustrent la STRUCTURE seulement : n\'écris RIEN en français.')
+                style_short = f'verbes d\'action au passé EN {language.upper()} ("Led…", "Designed…")'
+            if reuse_scoring:
+                role_block = ("🎯 RÔLE : tu es un consultant en recrutement qui met en forme FIDÈLEMENT le CV d'un candidat "
+                              "au format TMC. Tu ne notes pas et n'évalues pas le candidat : tu reformules uniquement ce qui "
+                              "figure dans son CV.")
+            else:
+                role_block = """🎯 RÔLE CRITIQUE - TU ES UN RECRUTEUR SENIOR PROFESSIONNEL:
+- Tu as 15+ ans d'expérience en recrutement technique
+- Tu travailles pour le CLIENT (l'entreprise qui recrute)
+- Ta mission: évaluer si le CANDIDAT correspond EXACTEMENT aux besoins du CLIENT
+- Tu dois être OBJECTIF, RIGOUREUX et REPRODUCTIBLE dans ton évaluation
+- Ton scoring doit être IDENTIQUE si tu analyses le même CV/JD plusieurs fois
+- Tu notes comme un examinateur professionnel, pas comme un vendeur"""
             language_instruction = f"""
 🚨 RÈGLE ABSOLUE - LANGUE {language.upper()} 🚨
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -1353,23 +1467,23 @@ Tu DOIS générer 100% du contenu en {language} - AUCUNE EXCEPTION:
 🔴 SI {language} = "French":
 - Utilise: "Analyste", "Gestion", "Configuration", "Développement", "Senior"
 - PAS: "Analyst", "Management", "Development"
-- Exemple titre: "Analyste QA Senior" ✓ (PAS "Senior QA Analyst" ✗)
-- Exemple description: "Configuration de SharePoint incluant gestion..."
+- Exemple d'ordre des mots : "Analyste <domaine> Senior" ✓ (PAS "Senior <domaine> Analyst" ✗)
+- Exemple de structure : "Configuration de <outil cité dans le CV> incluant ..."
 - Style: Français professionnel standard
 
 🔴 SI {language} = "English":
 - Utilise: "Analyst", "Management", "Configuration", "Development", "Senior"
 - PAS: "Analyste", "Gestion", "Développement"
-- Exemple titre: "Senior QA Analyst" ✓ (PAS "Analyste QA Senior" ✗)
-- Exemple description: "SharePoint configuration including management..."
+- Word order example: "Senior <domain> Analyst" ✓ (NOT "Analyste <domain> Senior" ✗)
+- Structure example: "<tool named in the CV> configuration including ..."
 - Style: Professional English standard
 
 IMPORTANT TITRE PROFESSIONNEL:
 - Adapte le titre à la Job Description
 - Le titre doit être COURT (3-5 mots maximum)
 - Le titre doit être en {language} - VÉRIFIE 2 FOIS
-- Si langue = French: ordre français (ex: "Analyste Configuration SharePoint")
-- Si langue = English: ordre anglais (ex: "SharePoint Configuration Analyst")
+- Si langue = French: ordre français (ex: "Analyste Configuration <outil>")
+- Si langue = English: ordre anglais (ex: "<tool> Configuration Analyst")
 
 VÉRIFICATION FINALE OBLIGATOIRE:
 Avant de répondre, relis TOUT ton JSON et confirme que:
@@ -1383,13 +1497,7 @@ Si UNE SEULE phrase n'est pas en {language} → RECOMMENCE TOUT.
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-🎯 RÔLE CRITIQUE - TU ES UN RECRUTEUR SENIOR PROFESSIONNEL:
-- Tu as 15+ ans d'expérience en recrutement technique
-- Tu travailles pour le CLIENT (l'entreprise qui recrute)
-- Ta mission: évaluer si le CANDIDAT correspond EXACTEMENT aux besoins du CLIENT
-- Tu dois être OBJECTIF, RIGOUREUX et REPRODUCTIBLE dans ton évaluation
-- Ton scoring doit être IDENTIQUE si tu analyses le même CV/JD plusieurs fois
-- Tu notes comme un examinateur professionnel, pas comme un vendeur
+{role_block}
 """
             
             # ✅ FIX: Choisir le prompt selon si on réutilise le matching ou non
@@ -1423,7 +1531,7 @@ Fais :
 2. PROFIL: paragraphe factuel de 4-5 lignes en {language}, reformulant le profil RÉEL (pas de superlatifs). 3-5 technologies réellement maîtrisées en **gras**.
 
 3. EXPÉRIENCES — reformulation LÉGÈRE (jamais de copié-collé mot à mot, jamais d'invention) :
-   - Style NOMINAL uniforme : chaque ligne commence par un nom d'action ("Conception de…", "Réalisation de…", "Développement de…", "Migration de…", "Analyse de…").
+   - {style_rule}.
    - JAMAIS à la 1re personne ("j'ai…"), JAMAIS à l'infinitif en tête ("Réaliser…").
    - Mêmes FAITS que le CV source, juste mieux formulés et homogènes.
    - Bullets courts (1 ligne), 4-6 par expérience max.
@@ -1432,7 +1540,7 @@ Réponds en JSON STRICT (sans markdown) avec cette structure:
 {{
   "titre_professionnel_enrichi": "TITRE COURT en {language} (3-5 mots max)",
   
-  "profil_enrichi": "Profil NARRATIF 5-6 lignes en {language} avec **3-5 technologies clés** en gras",
+  "profil_enrichi": "Profil factuel de 4-5 lignes en {language} avec **3-5 technologies clés réellement présentes dans le CV** en gras",
   
   "mots_cles_a_mettre_en_gras": ["Technologies RÉELLEMENT présentes dans le CV (recoupant éventuellement la JD) - PAS de technos absentes du CV"],
   
@@ -1461,10 +1569,10 @@ Réponds en JSON STRICT (sans markdown) avec cette structure:
       "entreprise": "Nom entreprise",
       "poste": "Titre RÉEL du poste (reformulé seulement si fidèle)",
       "responsabilites": [
-        "Configuration **Open edX** incluant structuration et intégration avec **SharePoint** pour gestion contenus",
-        "Automatisation processus documentaires via **Power Automate** et **Teams** pour améliorer efficacité"
+        "<Action réelle tirée du CV> avec **<outil réellement cité dans le CV>** pour <objectif mentionné dans le CV>",
+        "<Autre action réelle> via **<outil réel>** (mêmes faits que le CV, aucun ajout)"
       ],
-      "environment": "**Open edX**, **SharePoint**, **Microsoft 365**, Teams, Power Automate, OneDrive, SQL"
+      "environment": "**<outil clé du CV>**, **<outil clé du CV>**, <autres outils cités dans cette expérience du CV>"
     }}
   ],
   
@@ -1476,10 +1584,7 @@ Réponds en JSON STRICT (sans markdown) avec cette structure:
     }}
   ],
   
-  "projets_enrichis": [
-    "Project description 1 in {language}",
-    "Project description 2 in {language}"
-  ]
+  "projets_enrichis": []
 }}
 
 FORMAT OBLIGATOIRE (COPIER format compétences):
@@ -1507,7 +1612,7 @@ IMPORTANT FINAL - RÈGLES JSON STRICTES:
 - PAS de markdown (```json ou ```)
 - TOUS les strings doivent utiliser des guillemets doubles ""
 - Vérifie que TOUTES les accolades et crochets sont fermés
-- Si tu hésites sur un champ, mets une valeur par défaut plutôt qu'une erreur
+- Si une information est absente du CV, laisse le champ vide ("" ou []) : n'invente JAMAIS une valeur
 
 Réponds UNIQUEMENT avec du JSON pur et COMPACT (une seule ligne, sans indentation), sans rien d'autre avant ou après."""
 
@@ -1524,7 +1629,7 @@ Réponds UNIQUEMENT avec du JSON pur et COMPACT (une seule ligne, sans indentati
 - Utilise UNIQUEMENT ce qui est RÉELLEMENT dans le CV source. INTERDIT d'ajouter compétence, techno, outil, chiffre ou résultat absent du CV.
 - La JD sert à choisir quels éléments VRAIS mettre en avant, JAMAIS à ajouter ce que le candidat n'a pas.
 - Ton sobre/factuel : INTERDIT les superlatifs et formules marketing ("exceptionnel", "expert reconnu", "passionné"...).
-- Expériences : style NOMINAL ("Conception de…", "Réalisation de…"), jamais à la 1re personne, jamais d'invention.
+- Expériences : {style_short}, jamais à la 1re personne, jamais d'invention.
 
 🎯 ANALYSE DE MATCHING PONDÉRÉE (ULTRA-CRITIQUE - COHÉRENCE ABSOLUE REQUISE):
 
@@ -1675,7 +1780,7 @@ Fais :
 
 3. N'ajoute AUCUN mot-clé de la JD que le candidat n'a pas (zéro invention)
 4. Garde les intitulés fidèles à la réalité
-5. EXPÉRIENCES : style NOMINAL uniforme ("Conception de…", "Réalisation de…"), jamais à la 1re personne ni à l'infinitif ; mêmes faits que le CV, bullets courts (1 ligne), 4-6 max
+5. EXPÉRIENCES : {style_short}, jamais à la 1re personne ; mêmes faits que le CV, bullets courts (1 ligne), 4-6 max
 
 Réponds en JSON STRICT (sans markdown) avec cette structure:
 {{
@@ -1704,7 +1809,7 @@ Réponds en JSON STRICT (sans markdown) avec cette structure:
   
   "titre_professionnel_enrichi": "TITRE COURT en {language} (3-5 mots max)",
   
-  "profil_enrichi": "Profil NARRATIF 5-6 lignes en {language} avec **3-5 technologies clés** en gras",
+  "profil_enrichi": "Profil factuel de 4-5 lignes en {language} avec **3-5 technologies clés réellement présentes dans le CV** en gras",
   
   "mots_cles_a_mettre_en_gras": ["Technologies RÉELLEMENT présentes dans le CV (recoupant éventuellement la JD) - PAS de technos absentes du CV"],
   
@@ -1733,10 +1838,10 @@ Réponds en JSON STRICT (sans markdown) avec cette structure:
       "entreprise": "Nom entreprise",
       "poste": "Titre RÉEL du poste (reformulé seulement si fidèle)",
       "responsabilites": [
-        "Configuration **Open edX** incluant structuration et intégration avec **SharePoint** pour gestion contenus",
-        "Automatisation processus documentaires via **Power Automate** et **Teams** pour améliorer efficacité"
+        "<Action réelle tirée du CV> avec **<outil réellement cité dans le CV>** pour <objectif mentionné dans le CV>",
+        "<Autre action réelle> via **<outil réel>** (mêmes faits que le CV, aucun ajout)"
       ],
-      "environment": "**Open edX**, **SharePoint**, **Microsoft 365**, Teams, Power Automate, OneDrive, SQL"
+      "environment": "**<outil clé du CV>**, **<outil clé du CV>**, <autres outils cités dans cette expérience du CV>"
     }}
   ],
   
@@ -1748,10 +1853,7 @@ Réponds en JSON STRICT (sans markdown) avec cette structure:
     }}
   ],
   
-  "projets_enrichis": [
-    "Project description 1 in {language}",
-    "Project description 2 in {language}"
-  ],
+  "projets_enrichis": [],
   
   FORMAT OBLIGATOIRE (COPIER format compétences):
   - Responsabilités: Technologies **isolées** dans texte normal (ex: "Configuration **Tech1** incluant **Tech2** pour résultats")
@@ -1826,12 +1928,16 @@ IMPORTANT FINAL - RÈGLES JSON STRICTES:
 - PAS de markdown (```json ou ```)
 - TOUS les strings doivent utiliser des guillemets doubles ""
 - Vérifie que TOUTES les accolades et crochets sont fermés
-- Si tu hésites sur un champ, mets une valeur par défaut plutôt qu'une erreur
+- Si une information est absente du CV, laisse le champ vide ("" ou []) : n'invente JAMAIS une valeur
 
 Réponds UNIQUEMENT avec du JSON pur et COMPACT (une seule ligne, sans indentation), sans rien d'autre avant ou après."""
 
             if extra_instruction:
                 prompt += "\n\n" + extra_instruction
+            prompt += ("\n\n🚨 RAPPEL FINAL — LANGUE DE SORTIE : " + str(language).upper() +
+                       ". TOUS les textes du JSON (titre, profil, descriptions de compétences, responsabilités) "
+                       "doivent être rédigés en " + str(language) + ", même si le CV source ou les exemples de ce prompt "
+                       "sont dans une autre langue. Seuls les noms propres, technologies et acronymes restent tels quels.")
             print(f">>> Calling Claude API for enrichment...", flush=True)
             response = self._track_create(
                 model=_MODEL_MAIN,
@@ -1859,7 +1965,6 @@ Réponds UNIQUEMENT avec du JSON pur et COMPACT (une seule ligne, sans indentati
         print(f">>> API Response received, extracting text...", flush=True)
         response_text = response.content[0].text.strip()
         print(f">>> Response length: {len(response_text)} characters", flush=True)
-        print(f">>> Response preview (first 500 chars):\n{response_text[:500]}", flush=True)
         
         # Nettoyer JSON
         if response_text.startswith('```json'):
@@ -1918,12 +2023,10 @@ Return the corrected JSON directly:"""
                 print(f"⚠️ Erreur JSON (attempt {attempt + 1}/{max_retries}): {e}", flush=True)
                 if attempt == 0:
                     print(f">>> JSON Error position: {e.pos}", flush=True)
-                    print(f">>> Problematic section: {response_text[max(0, e.pos-100):e.pos+100]}", flush=True)
                 
                 if attempt == max_retries - 1:
                     # Dernier essai échoué: retourner dict vide
                     print(f">>> All parsing attempts failed. Returning empty dict.", flush=True)
-                    print(f">>> Full response text:\n{response_text}", flush=True)
                     return {}
                 else:
                     # Continuer au prochain retry
@@ -1955,9 +2058,9 @@ Return the corrected JSON directly:"""
         # ⏱️ Calculer le temps de traitement
         processing_time = round(time.time() - start_time, 2)
         
-        # 💰 Calculer le coût (prix Claude Sonnet 4.5: $3/MTok input, $15/MTok output)
-        cost_input = (input_tokens / 1_000_000) * 3.0
-        cost_output = (output_tokens / 1_000_000) * 15.0
+        # 💰 Cout estime (tarifs du modele courant, voir _PRICE_IN / _PRICE_OUT)
+        cost_input = input_tokens * _PRICE_IN
+        cost_output = output_tokens * _PRICE_OUT
         total_cost = round(cost_input + cost_output, 4)
         
         # 📈 Ajouter les métadonnées dans le résultat
@@ -2002,15 +2105,6 @@ Return the corrected JSON directly:"""
                     emoji = '✅'
                 print(f"      {emoji} {domaine.get('domaine', 'N/A')}: {domaine.get('score', 0)}/{domaine.get('score_max', 0)} ({domaine.get('poids', 0)}%)")
         
-        # DEBUG: Afficher une responsabilité pour voir le format
-        if enriched.get('experiences_enrichies'):
-            first_exp = enriched['experiences_enrichies'][0]
-            if first_exp.get('responsabilites'):
-                print(f"\n🔍 DEBUG - Première responsabilité :")
-                print(f"   {first_exp['responsabilites'][0]}")
-            if first_exp.get('environment'):
-                print(f"\n🔍 DEBUG - Environnement :")
-                print(f"   {first_exp['environment']}")
         
         # 🚨 Vérification critique: le dict ne doit pas être vide
         if not enriched:
@@ -2248,8 +2342,6 @@ Return the corrected JSON directly:"""
         
         print(f"✅ Mapping terminé!")
         print(f"   Nom: [ANONYMIZED]")
-        print(f"   Titre: {titre_professionnel}")
-        print(f"   Langues: {langues}")
         print(f"   Profil: RichText généré")
         total_competences = sum(len(v) for v in skills_categorized.values() if isinstance(v, list))
         print(f"   Catégories: {len(skills_categorized)}")
@@ -2262,7 +2354,7 @@ Return the corrected JSON directly:"""
     # MODULE 5 : GÉNÉRATION DOCX TMC
     # ========================================
     
-    def find_template_file(self, template_name: str = "TMC_NA_template_FR.docx") -> str:
+    def find_template_file(self, template_name: str = "Template_FR.docx") -> str:
         """Recherche intelligente du template dans plusieurs emplacements possibles"""
         from pathlib import Path
         
@@ -2303,7 +2395,7 @@ Return the corrected JSON directly:"""
         print(f"\n   💡 Astuce: Définir TMC_TEMPLATE_PATH pour spécifier un emplacement personnalisé")
         raise FileNotFoundError(f"Template TMC introuvable: {template_name}")
     
-    def generate_tmc_docx(self, context: Dict[str, Any], output_path: str, template_path: str = "TMC_NA_template_FR.docx"):
+    def generate_tmc_docx(self, context: Dict[str, Any], output_path: str, template_path: str = "Template_FR.docx"):
         """Générer le CV TMC final avec docxtpl"""
         print(f"📝 Génération du CV TMC: {output_path}")
         
@@ -2545,171 +2637,6 @@ Return the corrected JSON directly:"""
         print("Skill matrix inseree en page 2", flush=True)
         return True
 
-    def generate_ms_cv_3parts(self, tmc_context, skills_matrix_path, output_path, 
-                              cover_template="TMC_NA_template_EN_Anonymise_CoverPage.docx",
-                              content_template="TMC_NA_template_EN_Anonymise_Content.docx"):
-        """
-        Génère un CV Morgan Stanley en 3 parties:
-        1. Cover page (photo + nom + titre + location + langues)
-        2. Skills Matrix (uploadée par le recruteur)
-        3. Contenu détaillé (profile + skills + experiences + education)
-        
-        Args:
-            tmc_context: Contexte enrichi du candidat
-            skills_matrix_path: Path vers le fichier Skills Matrix uploadé
-            output_path: Path pour le fichier final
-            cover_template: Template pour la cover page
-            content_template: Template pour le contenu détaillé
-        
-        Returns:
-            tuple: (success: bool, output_path: str)
-        """
-        try:
-            from pathlib import Path
-            from docxcompose.composer import Composer
-            from docx import Document
-            import shutil
-            
-            # Dossier temporaire
-            temp_dir = Path("/tmp/cv_optimizer_ms")
-            temp_dir.mkdir(exist_ok=True)
-            
-            # ÉTAPE 1: Générer cover page
-            print("🎨 Generating cover page...")
-            cover_path = temp_dir / "cover.docx"
-            
-            # ✅ FIX: Passer seulement le nom du template, find_template_file va le chercher
-            print(f"   📄 Using cover template: {cover_template}")
-            
-            self.generate_tmc_docx(
-                tmc_context, 
-                str(cover_path), 
-                template_path=cover_template  # Juste le nom, pas le chemin complet
-            )
-            print(f"   ✅ Cover page generated: {cover_path.name}")
-            
-            # ÉTAPE 2: Merger cover + Skills Matrix
-            print("🔗 Merging cover with Skills Matrix...")
-            cover_with_skills = temp_dir / "cover_and_skills.docx"
-            
-            # Charger les deux documents
-            cover_doc = Document(str(cover_path))
-            skills_doc = Document(skills_matrix_path)
-            
-            # ✅ V1.3.4.2 FIX: Change table width from fixed to auto to prevent horizontal shift
-            print("🔧 Fixing Skills Matrix table width...")
-            tables_fixed = fix_table_width_to_auto(skills_doc)
-            print(f"   ✅ Fixed {tables_fixed} table(s) to auto width")
-            
-            # V1.3.4 FIX: Ajuster les marges de la Skills Matrix pour correspondre au template
-            # Copier les marges du cover vers skills avant merge
-            cover_sections = cover_doc.sections
-            skills_sections = skills_doc.sections
-            
-            if cover_sections and skills_sections:
-                # Utiliser les marges du template pour la Skills Matrix
-                for section in skills_sections:
-                    section.top_margin = cover_sections[0].top_margin
-                    section.bottom_margin = cover_sections[0].bottom_margin
-                    section.left_margin = cover_sections[0].left_margin
-                    section.right_margin = cover_sections[0].right_margin
-            
-            # V1.3.4.1 FIX: Supprimer les espacements au début de la Skills Matrix
-            # Ceci assure que le contenu commence exactement en haut de la page
-            from docx.shared import Pt
-            from docx.oxml import parse_xml
-            
-            # Supprimer TOUS les paragraphes vides au début du body XML
-            # Travailler directement sur body._element pour avoir l'ordre exact
-            body = skills_doc.element.body
-            elements_to_remove = []
-            
-            # Parcourir les éléments dans l'ordre et marquer les paragraphes vides au début
-            for elem in body:
-                tag = elem.tag.split('}')[-1] if '}' in elem.tag else elem.tag
-                
-                if tag == 'p':  # C'est un paragraphe
-                    # Vérifier s'il est vide (pas de texte)
-                    ns = {'w': 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'}
-                    text_elems = elem.findall('.//w:t', ns)
-                    text_content = ''.join([t.text for t in text_elems if t.text])
-                    
-                    if not text_content.strip():
-                        # Paragraphe vide au début → marquer pour suppression
-                        elements_to_remove.append(elem)
-                    else:
-                        # Premier paragraphe avec texte → arrêter
-                        break
-                elif tag == 'tbl':
-                    # On a atteint une table → arrêter
-                    break
-            
-            # Supprimer les éléments marqués
-            for elem in elements_to_remove:
-                body.remove(elem)
-            
-            print(f"   🧹 Removed {len(elements_to_remove)} empty paragraphs from Skills Matrix")
-            
-            # Réinitialiser le spacing du premier élément restant (si paragraphe)
-            if skills_doc.paragraphs:
-                first_para = skills_doc.paragraphs[0]
-                first_para.paragraph_format.space_before = Pt(0)
-                first_para.paragraph_format.space_after = Pt(0)
-            
-            # Ajouter page break après cover
-            cover_doc.add_page_break()
-            
-            # Merger avec docxcompose
-            composer = Composer(cover_doc)
-            composer.append(skills_doc)
-            
-            # Sauvegarder
-            composer.save(str(cover_with_skills))
-            print(f"   ✅ Cover + Skills Matrix merged")
-            
-            # ÉTAPE 3: Générer contenu détaillé
-            print("📝 Generating detailed content...")
-            content_path = temp_dir / "content.docx"
-            
-            # ✅ FIX: Passer seulement le nom du template
-            print(f"   📄 Using content template: {content_template}")
-            
-            self.generate_tmc_docx(
-                tmc_context,
-                str(content_path),
-                template_path=content_template  # Juste le nom, pas le chemin complet
-            )
-            print(f"   ✅ Content generated: {content_path.name}")
-            
-            # ÉTAPE 4: Merger tout ensemble
-            print("🔗 Merging everything...")
-            
-            # Charger cover+skills
-            final_doc = Document(str(cover_with_skills))
-            
-            # Ajouter page break avant content
-            final_doc.add_page_break()
-            
-            # Merger avec content
-            final_composer = Composer(final_doc)
-            content_doc = Document(str(content_path))
-            final_composer.append(content_doc)
-            
-            # Sauvegarder le document final
-            final_composer.save(str(output_path))
-            print(f"✅ Final CV saved: {output_path}")
-            
-            # Nettoyer les fichiers temporaires
-            shutil.rmtree(temp_dir, ignore_errors=True)
-            
-            return True, str(output_path)
-            
-        except Exception as e:
-            error_msg = f"Error generating MS CV: {str(e)}"
-            print(f"❌ {error_msg}")
-            import traceback
-            traceback.print_exc()
-            return False, error_msg
     def apply_bold_post_processing(self, docx_path: str, keywords: list):
         """Post-traiter le document pour mettre en gras les technologies dans les tableaux"""
         print(f"🎨 Application du gras sur les technologies...")
@@ -2874,6 +2801,48 @@ def main():
 
 if __name__ == '__main__':
     main()
+
+
+def _norm_txt(t):
+    import unicodedata as _ud
+    t = _ud.normalize("NFKD", str(t or "")).encode("ascii", "ignore").decode().lower()
+    return re.sub(r"[^a-z0-9+#./ ]+", " ", t)
+
+
+def _check_fidelity(enriched, source_text):
+    """Liste les termes mis en **gras** dans le CV genere qui n'apparaissent pas dans le CV source.
+    Controle deterministe (sans IA) : un terme signale n'est pas forcement faux (traduction,
+    reformulation), mais doit etre verifie par le recruteur avant envoi."""
+    src = " " + re.sub(r"\s+", " ", _norm_txt(source_text)) + " "
+    if len(src) < 50 or not isinstance(enriched, dict):
+        return []
+    texts = [enriched.get("profil_enrichi") or ""]
+    comp = enriched.get("competences_enrichies")
+    if isinstance(comp, dict):
+        for items in comp.values():
+            if isinstance(items, list):
+                texts += [str(x) for x in items]
+    for exp in enriched.get("experiences_enrichies") or []:
+        if isinstance(exp, dict):
+            texts += [str(x) for x in (exp.get("responsabilites") or [])]
+            texts.append(str(exp.get("environment") or ""))
+    flagged, seen = [], set()
+    for t in texts:
+        for term in re.findall(r"\*\*(.+?)\*\*", t):
+            key = re.sub(r"\s+", " ", _norm_txt(term)).strip()
+            if not key or key in seen or len(key) < 2:
+                continue
+            seen.add(key)
+            if f" {key} " in src or key in src:
+                continue
+            words = [w for w in key.split() if len(w) >= 3]
+            if words and all(f"{w}" in src for w in words):
+                continue
+            flagged.append(term.strip())
+    return flagged
+
+
+CVEnricher.check_fidelity = staticmethod(_check_fidelity)
 
 
 def friendly_api_error(err) -> str:
